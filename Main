@@ -6,98 +6,149 @@ function processReviewImages() {
     return;
   }
   var reviewsFolder = reviewsFolderIterator.next();
-  
+
   // Process all files directly in the Reviews folder.
   var files = reviewsFolder.getFiles();
   while (files.hasNext()) {
     var file = files.next();
-    
+
     // Only process image files.
-    if (!file.getMimeType().startsWith("image/")) {
+    var mime = file.getMimeType() || "";
+    if (!mime.startsWith("image/")) {
       continue;
     }
-    
-    // Example file name: "J Doe 1-5-26" or "J Doe J Smith 1-5-26"
-    // Remove file extension if it exists.
+
     var fileName = file.getName();
     var baseFileName = fileName.replace(/\.[^/.]+$/, ""); // remove extension
+    // Normalize multiple spaces → single space, trim
+    baseFileName = baseFileName.replace(/\s+/g, " ").trim();
     var tokens = baseFileName.split(" ");
-    
-    // Validate that we have at least 3 tokens (for one employee: first initial, last name, date).
+
     if (tokens.length < 3) {
-      Logger.log("Filename does not meet naming convention: " + fileName);
+      Logger.log("Filename does not meet naming convention (need at least FirstInitial LastName Date): " + fileName);
       continue;
     }
-    
-    // The last token is the review date in M-D-YY format.
-    var reviewDateStr = tokens[tokens.length - 1];
+
+    // --- Find the date token scanning from the end ---
+    // Expected date format: M-D-YY (e.g., 5-29-25)
+    var dateIndex = findDateTokenIndex(tokens);
+    if (dateIndex === -1) {
+      Logger.log("Date format error in filename (expected M-D-YY): " + fileName);
+      continue;
+    }
+
+    var reviewDateStr = tokens[dateIndex];
     var dateParts = reviewDateStr.split("-");
-    if (dateParts.length !== 3) {
-      Logger.log("Date format error in filename: " + fileName);
-      continue;
-    }
     var month = parseInt(dateParts[0], 10);
     var day = parseInt(dateParts[1], 10);
     var shortYear = parseInt(dateParts[2], 10);
-    // Convert short year (assumed to be 00-99) into full year (assumes 2000+)
+    if (
+      isNaN(month) || isNaN(day) || isNaN(shortYear) ||
+      month < 1 || month > 12 || day < 1 || day > 31
+    ) {
+      Logger.log("Invalid numeric date in filename: " + fileName);
+      continue;
+    }
+
     var fullYear = 2000 + shortYear;
-    
-    // Construct the review date.
     var reviewDate = new Date(fullYear, month - 1, day);
-    
+
     // --- Yearly > Weekly Folder Structure ---
-    // Ensure the year folder exists in the Reviews folder.
     var yearFolderName = fullYear.toString();
     var yearFolder = getOrCreateFolder(reviewsFolder, yearFolderName);
-    
-    // Determine the week folder name.
-    // Weeks are defined as Sunday through Saturday.
-    var dayOfWeek = reviewDate.getDay(); // Sunday = 0, Monday = 1, etc.
+
+    // Sunday–Saturday week (folder named M-D-YY of the week's Sunday)
+    var dayOfWeek = reviewDate.getDay(); // Sunday = 0
     var sundayDate = new Date(reviewDate);
     sundayDate.setDate(reviewDate.getDate() - dayOfWeek);
     var weekFolderName = (sundayDate.getMonth() + 1) + "-" +
                          sundayDate.getDate() + "-" +
                          (sundayDate.getFullYear() % 100);
     var weekFolder = getOrCreateFolder(yearFolder, weekFolderName);
-    
-    // Use the first reviewer's initials and last name (first two tokens) for the reviewer folder.
+
+    // Reviewer folder uses the FIRST reviewer (first two tokens before date)
+    if (dateIndex < 2) {
+      Logger.log("Not enough tokens for first reviewer: " + fileName);
+      continue;
+    }
     var reviewerFolderName = tokens[0] + " " + tokens[1];
     var reviewerFolder = getOrCreateFolder(weekFolder, reviewerFolderName);
-    
-    // Make a copy of the file to go into the weekly folder.
+
+    // Copy into weekly/reviewer folder
     file.makeCopy(fileName, reviewerFolder);
     Logger.log("Copied file '" + fileName + "' to folder: " +
                yearFolderName + " > " + weekFolderName + " > " + reviewerFolderName);
-    
-    // --- By Employee Folder Structure (as subfolder of Reviews) ---
-    // Get or create the "By Employee" folder inside the Reviews folder.
+
+    // --- By Employee Folder Structure ---
     var byEmployeeFolder = getOrCreateFolder(reviewsFolder, "By Employee");
-    
-    // Process each employee in the file name (all tokens except the last one, which is the date).
-    for (var i = 0; i < tokens.length - 1; i += 2) {
+
+    // All tokens BEFORE dateIndex are employees in pairs: [F L] [F L] ...
+    var employeeTokensCount = dateIndex;
+    if (employeeTokensCount % 2 !== 0) {
+      Logger.log("Employee tokens before date must be in FirstInitial LastName pairs: " + fileName);
+      // We can still try to proceed by ignoring the last stray token
+      employeeTokensCount = employeeTokensCount - 1;
+    }
+
+    for (var i = 0; i < employeeTokensCount; i += 2) {
       var employeeBaseName = tokens[i] + " " + tokens[i + 1];
-      // Get or create the employee folder using the base name.
+
+      // Get or create the employee folder using the base name (ignoring " (n)" if present)
       var employeeFolder = getOrCreateFolderByBaseName(byEmployeeFolder, employeeBaseName);
-      // Get or create the year folder inside the employee folder.
+
+      // Get or create the year folder inside the employee folder (with count suffix support)
       var employeeYearFolder = getOrCreateFolderByBaseName(employeeFolder, fullYear.toString());
-      
-      // Make a copy of the file to go into the employee year folder.
+
+      // Copy into employee/year
       file.makeCopy(fileName, employeeYearFolder);
       Logger.log("Copied file '" + fileName + "' to By Employee folder: " +
                   employeeBaseName + " > " + fullYear.toString());
-      
-      // Update folder names to reflect the current review counts.
+
+      // Update folder names to reflect review counts
       updateEmployeeYearFolderName(employeeYearFolder);
       updateEmployeeFolderName(employeeFolder);
     }
-    
+
     // Remove the original file from the Reviews folder so it's not reprocessed.
-    reviewsFolder.removeFile(file);
+    // (Copies remain in destination folders.)
+    try {
+      reviewsFolder.removeFile(file);
+    } catch (e) {
+      Logger.log("Could not remove original file (maybe already moved/permission): " + fileName + " | " + e);
+    }
   }
 }
 
 /**
- * Helper function for the Reviews folder structure (exact name match).
+ * Find the index of the date token scanning from the end, skipping trailing
+ * parenthetical tags like "(2)".
+ * Returns -1 if no valid M-D-YY token is found.
+ */
+function findDateTokenIndex(tokens) {
+  // Pattern for M-D-YY (1–2 digits for M & D, exactly 2 digits for YY)
+  var dateRe = /^\d{1,2}-\d{1,2}-\d{2}$/;
+  // Pattern for trailing tags like "(2)", "(rev)", "(final)" — keep it numeric only per your example
+  var parenNumericRe = /^\(\d+\)$/;
+
+  for (var idx = tokens.length - 1; idx >= 0; idx--) {
+    var t = tokens[idx];
+    // Skip trailing "(2)"-style tokens
+    if (parenNumericRe.test(t)) {
+      continue;
+    }
+    if (dateRe.test(t)) {
+      return idx;
+    }
+    // If we meet a non-paren token that isn't a date, stop (we expect date to be the last non-paren)
+    // But to be resilient, we keep scanning just in case there are extra tags after names.
+    // Comment out the break to be more permissive:
+    // break;
+  }
+  return -1;
+}
+
+/**
+ * Helper: exact-match folder by name or create it.
  */
 function getOrCreateFolder(parentFolder, folderName) {
   var folderIterator = parentFolder.getFoldersByName(folderName);
@@ -109,9 +160,8 @@ function getOrCreateFolder(parentFolder, folderName) {
 }
 
 /**
- * Helper function: Searches for a folder in parentFolder whose name (base part)
- * matches baseName (ignoring any trailing " (count)").
- * If not found, creates a new folder with the baseName.
+ * Helper: Searches for a folder in parentFolder whose base name (name with any trailing " (number)" removed)
+ * matches baseName. If not found, creates a new folder with baseName.
  */
 function getOrCreateFolderByBaseName(parentFolder, baseName) {
   var folders = parentFolder.getFolders();
@@ -126,15 +176,15 @@ function getOrCreateFolderByBaseName(parentFolder, baseName) {
 }
 
 /**
- * Helper function: Extracts the base name by removing any trailing " (number)".
+ * Remove trailing " (number)" from a folder name.
  */
 function getBaseName(folderName) {
   return folderName.replace(/\s\(\d+\)$/, '');
 }
 
 /**
- * Updates an employee year folder's name to include the count of reviews (image files) it contains.
- * For example, if the base folder name is "2025" and it has 20 files, it becomes "2025 (20)".
+ * Update an employee-year folder's name to include the count of files it contains.
+ * E.g., "2025" → "2025 (20)".
  */
 function updateEmployeeYearFolderName(yearFolder) {
   var count = 0;
@@ -151,21 +201,19 @@ function updateEmployeeYearFolderName(yearFolder) {
 }
 
 /**
- * Updates an employee folder's name to include the total count of reviews in all its year subfolders.
- * For example, if the base folder name is "R Bertolani" and the sum is 12, it becomes "R Bertolani (12)".
+ * Update an employee folder's name to include the total count across its year subfolders.
+ * E.g., "R Bertolani" → "R Bertolani (12)".
  */
 function updateEmployeeFolderName(employeeFolder) {
   var totalCount = 0;
   var yearFolders = employeeFolder.getFolders();
   while (yearFolders.hasNext()) {
     var yearFolder = yearFolders.next();
-    var count = 0;
     var files = yearFolder.getFiles();
     while (files.hasNext()) {
       files.next();
-      count++;
+      totalCount++;
     }
-    totalCount += count;
   }
   var baseName = getBaseName(employeeFolder.getName());
   var newName = baseName + " (" + totalCount + ")";
