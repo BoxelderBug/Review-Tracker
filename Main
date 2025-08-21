@@ -1,0 +1,175 @@
+function processReviewImages() {
+  // Get the main "Reviews" folder (assumes unique name).
+  var reviewsFolderIterator = DriveApp.getFoldersByName("Reviews");
+  if (!reviewsFolderIterator.hasNext()) {
+    Logger.log('Main "Reviews" folder not found.');
+    return;
+  }
+  var reviewsFolder = reviewsFolderIterator.next();
+  
+  // Process all files directly in the Reviews folder.
+  var files = reviewsFolder.getFiles();
+  while (files.hasNext()) {
+    var file = files.next();
+    
+    // Only process image files.
+    if (!file.getMimeType().startsWith("image/")) {
+      continue;
+    }
+    
+    // Example file name: "J Doe 1-5-26" or "J Doe J Smith 1-5-26"
+    // Remove file extension if it exists.
+    var fileName = file.getName();
+    var baseFileName = fileName.replace(/\.[^/.]+$/, ""); // remove extension
+    var tokens = baseFileName.split(" ");
+    
+    // Validate that we have at least 3 tokens (for one employee: first initial, last name, date).
+    if (tokens.length < 3) {
+      Logger.log("Filename does not meet naming convention: " + fileName);
+      continue;
+    }
+    
+    // The last token is the review date in M-D-YY format.
+    var reviewDateStr = tokens[tokens.length - 1];
+    var dateParts = reviewDateStr.split("-");
+    if (dateParts.length !== 3) {
+      Logger.log("Date format error in filename: " + fileName);
+      continue;
+    }
+    var month = parseInt(dateParts[0], 10);
+    var day = parseInt(dateParts[1], 10);
+    var shortYear = parseInt(dateParts[2], 10);
+    // Convert short year (assumed to be 00-99) into full year (assumes 2000+)
+    var fullYear = 2000 + shortYear;
+    
+    // Construct the review date.
+    var reviewDate = new Date(fullYear, month - 1, day);
+    
+    // --- Yearly > Weekly Folder Structure ---
+    // Ensure the year folder exists in the Reviews folder.
+    var yearFolderName = fullYear.toString();
+    var yearFolder = getOrCreateFolder(reviewsFolder, yearFolderName);
+    
+    // Determine the week folder name.
+    // Weeks are defined as Sunday through Saturday.
+    var dayOfWeek = reviewDate.getDay(); // Sunday = 0, Monday = 1, etc.
+    var sundayDate = new Date(reviewDate);
+    sundayDate.setDate(reviewDate.getDate() - dayOfWeek);
+    var weekFolderName = (sundayDate.getMonth() + 1) + "-" +
+                         sundayDate.getDate() + "-" +
+                         (sundayDate.getFullYear() % 100);
+    var weekFolder = getOrCreateFolder(yearFolder, weekFolderName);
+    
+    // Use the first reviewer's initials and last name (first two tokens) for the reviewer folder.
+    var reviewerFolderName = tokens[0] + " " + tokens[1];
+    var reviewerFolder = getOrCreateFolder(weekFolder, reviewerFolderName);
+    
+    // Make a copy of the file to go into the weekly folder.
+    file.makeCopy(fileName, reviewerFolder);
+    Logger.log("Copied file '" + fileName + "' to folder: " +
+               yearFolderName + " > " + weekFolderName + " > " + reviewerFolderName);
+    
+    // --- By Employee Folder Structure (as subfolder of Reviews) ---
+    // Get or create the "By Employee" folder inside the Reviews folder.
+    var byEmployeeFolder = getOrCreateFolder(reviewsFolder, "By Employee");
+    
+    // Process each employee in the file name (all tokens except the last one, which is the date).
+    for (var i = 0; i < tokens.length - 1; i += 2) {
+      var employeeBaseName = tokens[i] + " " + tokens[i + 1];
+      // Get or create the employee folder using the base name.
+      var employeeFolder = getOrCreateFolderByBaseName(byEmployeeFolder, employeeBaseName);
+      // Get or create the year folder inside the employee folder.
+      var employeeYearFolder = getOrCreateFolderByBaseName(employeeFolder, fullYear.toString());
+      
+      // Make a copy of the file to go into the employee year folder.
+      file.makeCopy(fileName, employeeYearFolder);
+      Logger.log("Copied file '" + fileName + "' to By Employee folder: " +
+                  employeeBaseName + " > " + fullYear.toString());
+      
+      // Update folder names to reflect the current review counts.
+      updateEmployeeYearFolderName(employeeYearFolder);
+      updateEmployeeFolderName(employeeFolder);
+    }
+    
+    // Remove the original file from the Reviews folder so it's not reprocessed.
+    reviewsFolder.removeFile(file);
+  }
+}
+
+/**
+ * Helper function for the Reviews folder structure (exact name match).
+ */
+function getOrCreateFolder(parentFolder, folderName) {
+  var folderIterator = parentFolder.getFoldersByName(folderName);
+  if (folderIterator.hasNext()) {
+    return folderIterator.next();
+  } else {
+    return parentFolder.createFolder(folderName);
+  }
+}
+
+/**
+ * Helper function: Searches for a folder in parentFolder whose name (base part)
+ * matches baseName (ignoring any trailing " (count)").
+ * If not found, creates a new folder with the baseName.
+ */
+function getOrCreateFolderByBaseName(parentFolder, baseName) {
+  var folders = parentFolder.getFolders();
+  while (folders.hasNext()) {
+    var folder = folders.next();
+    var folderBaseName = getBaseName(folder.getName());
+    if (folderBaseName === baseName) {
+      return folder;
+    }
+  }
+  return parentFolder.createFolder(baseName);
+}
+
+/**
+ * Helper function: Extracts the base name by removing any trailing " (number)".
+ */
+function getBaseName(folderName) {
+  return folderName.replace(/\s\(\d+\)$/, '');
+}
+
+/**
+ * Updates an employee year folder's name to include the count of reviews (image files) it contains.
+ * For example, if the base folder name is "2025" and it has 20 files, it becomes "2025 (20)".
+ */
+function updateEmployeeYearFolderName(yearFolder) {
+  var count = 0;
+  var files = yearFolder.getFiles();
+  while (files.hasNext()) {
+    files.next();
+    count++;
+  }
+  var baseName = getBaseName(yearFolder.getName());
+  var newName = baseName + " (" + count + ")";
+  if (yearFolder.getName() !== newName) {
+    yearFolder.setName(newName);
+  }
+}
+
+/**
+ * Updates an employee folder's name to include the total count of reviews in all its year subfolders.
+ * For example, if the base folder name is "R Bertolani" and the sum is 12, it becomes "R Bertolani (12)".
+ */
+function updateEmployeeFolderName(employeeFolder) {
+  var totalCount = 0;
+  var yearFolders = employeeFolder.getFolders();
+  while (yearFolders.hasNext()) {
+    var yearFolder = yearFolders.next();
+    var count = 0;
+    var files = yearFolder.getFiles();
+    while (files.hasNext()) {
+      files.next();
+      count++;
+    }
+    totalCount += count;
+  }
+  var baseName = getBaseName(employeeFolder.getName());
+  var newName = baseName + " (" + totalCount + ")";
+  if (employeeFolder.getName() !== newName) {
+    employeeFolder.setName(newName);
+  }
+}
